@@ -64,25 +64,12 @@ def get_default_credentials_dir():
     Environment variable priority:
     1. WORKSPACE_MCP_CREDENTIALS_DIR (preferred)
     2. GOOGLE_MCP_CREDENTIALS_DIR (backward compatibility)
-    3. ~/.google_workspace_mcp/credentials (default)
+    3. <WORKSPACE_MCP_DIR>/credentials
+    4. ~/.google_workspace_mcp/credentials (default)
     """
-    # Check WORKSPACE_MCP_CREDENTIALS_DIR first (preferred)
-    workspace_creds_dir = os.getenv("WORKSPACE_MCP_CREDENTIALS_DIR")
-    if workspace_creds_dir:
-        return os.path.expanduser(workspace_creds_dir)
+    from core.paths import get_credentials_dir
 
-    # Fall back to GOOGLE_MCP_CREDENTIALS_DIR for backward compatibility
-    google_creds_dir = os.getenv("GOOGLE_MCP_CREDENTIALS_DIR")
-    if google_creds_dir:
-        return os.path.expanduser(google_creds_dir)
-
-    # Use user home directory for credentials storage
-    home_dir = os.path.expanduser("~")
-    if home_dir and home_dir != "~":  # Valid home directory found
-        return os.path.join(home_dir, ".google_workspace_mcp", "credentials")
-
-    # Fallback to current working directory if home directory is not accessible
-    return os.path.join(os.getcwd(), ".credentials")
+    return get_credentials_dir()
 
 
 DEFAULT_CREDENTIALS_DIR = get_default_credentials_dir()

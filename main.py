@@ -3,11 +3,12 @@ import argparse
 import json
 import logging
 import os
+import signal
 import socket
 import sys
 from functools import partial
 from importlib import metadata, import_module
-from typing import NoReturn
+from typing import NoReturn, Optional
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 from core.startup_ui import StartupDisplay, collapse_home, wordmark_lines
@@ -191,6 +192,40 @@ def resolve_stdio_callback_port() -> None:
             os.environ["WORKSPACE_MCP_PORT"] = str(pinned_port)
             os.environ["WORKSPACE_MCP_RESOLVED_PORT"] = "1"
     reload_oauth_config()
+
+
+def resolve_unix_socket_path(args) -> Optional[str]:
+    """Return the Unix socket path when socket mode is requested, else None."""
+    from core.paths import get_default_socket_path, get_socket_path
+
+    env_path = get_socket_path()
+    requested = args.unix_socket is not None or bool(env_path)
+    if not requested:
+        return None
+    if args.transport != "streamable-http" and args.unix_socket is None:
+        # A profile-wide WORKSPACE_MCP_SOCKET must not break stdio launches.
+        add_startup_notice(
+            "WORKSPACE_MCP_SOCKET is ignored: it applies only to "
+            "--transport streamable-http."
+        )
+        return None
+    if args.transport != "streamable-http":
+        print(
+            "Error: --unix-socket / WORKSPACE_MCP_SOCKET require "
+            "--transport streamable-http.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if get_oauth_config().is_oauth21_enabled():
+        print(
+            "Error: Unix socket mode serves one local user and is incompatible with "
+            "MCP_ENABLE_OAUTH21=true.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return os.path.expanduser(args.unix_socket or "") or (
+        get_socket_path() or get_default_socket_path()
+    )
 
 
 def resolve_callback_port_for_transport(transport: str) -> None:
@@ -457,14 +492,10 @@ def _client_secret_field() -> tuple[str, str, str]:
 
 def _credentials_dir_field() -> tuple[str, str, str]:
     """Describe the credentials directory, mirroring credential_store resolution."""
-    for name in ("WORKSPACE_MCP_CREDENTIALS_DIR", "GOOGLE_MCP_CREDENTIALS_DIR"):
-        value = os.getenv(name)
-        if value:
-            return name, collapse_home(os.path.expanduser(value)), "on"
-    default = os.path.join(
-        os.path.expanduser("~"), ".google_workspace_mcp", "credentials"
-    )
-    return "WORKSPACE_MCP_CREDENTIALS_DIR", collapse_home(default), "off"
+    from core.paths import credentials_dir_source, get_credentials_dir
+
+    name, is_set = credentials_dir_source()
+    return name, collapse_home(get_credentials_dir()), "on" if is_set else "off"
 
 
 def describe_credential_config() -> list[tuple[str, str, str]]:
@@ -535,6 +566,49 @@ def _restore_stdout() -> None:
         print(captured, end="", file=sys.stderr)
 
 
+def _run_on_unix_socket(ui, path: str, stateless: bool) -> None:
+    """Serve streamable-http on a pre-bound private socket until shutdown."""
+    import atexit
+
+    from core.unix_socket import (
+        UnixSocketError,
+        bind_private_unix_socket,
+        remove_socket,
+        socket_identity,
+    )
+
+    try:
+        sock = bind_private_unix_socket(path)
+    except (UnixSocketError, OSError) as exc:
+        fatal(ui, f"Cannot start Unix socket server on {path}", str(exc))
+    identity = socket_identity(path)
+
+    def _cleanup() -> None:
+        remove_socket(path, identity)
+
+    atexit.register(_cleanup)
+
+    def _remove_then_die(signum, _frame) -> None:
+        # uvicorn re-raises the signal after shutting down, which skips both
+        # `finally` and atexit, so the socket would be left behind.
+        _cleanup()
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _remove_then_die)
+    try:
+        server.run(
+            transport="streamable-http",
+            sockets=[sock],
+            stateless_http=stateless,
+            show_banner=False,
+        )
+    finally:
+        _cleanup()
+
+
 def main():
     """
     Main entry point for the Google Workspace MCP server.
@@ -556,6 +630,20 @@ def main():
         "--single-user",
         action="store_true",
         help="Run in single-user mode - bypass session mapping and use any credentials from the credentials directory",
+    )
+    parser.add_argument(
+        "--unix-socket",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Serve streamable-http on a private (mode 0600) Unix socket instead of a "
+            "TCP port, so only the owning OS user can connect. PATH defaults to "
+            "WORKSPACE_MCP_SOCKET, then <data dir>/<short-hostname>.sock. "
+            "Legacy (non-OAuth 2.1) mode only. Give the path as --unix-socket=PATH; "
+            "a bare word after the flag is taken as the path."
+        ),
     )
     parser.add_argument(
         "--tools",
@@ -737,7 +825,12 @@ def main():
         sys.exit(1)
 
     validate_streamable_http_auth(args.transport)
+    unix_socket_path = resolve_unix_socket_path(args)
     resolve_callback_port_for_transport(args.transport)
+    if unix_socket_path:
+        # The socket has no TCP port to receive the Google redirect, so the
+        # loopback callback listener used by stdio serves it instead.
+        resolve_stdio_callback_port()
 
     # Set port and base URI once for reuse throughout the function
     if os.getenv("WORKSPACE_MCP_RESOLVED_PORT") == "1":
@@ -1027,12 +1120,17 @@ def main():
 
     try:
         # Set transport mode for OAuth callback handling
-        set_transport_mode(args.transport)
+        # A Unix socket serves exactly one local user, like stdio: tools save
+        # files to disk and OAuth uses the loopback callback listener.
+        set_transport_mode("stdio" if unix_socket_path else args.transport)
 
         # Configure auth initialization for FastMCP lifecycle events
         if args.transport == "streamable-http":
             configure_server_for_http()
-            ui.step("HTTP server", f"{base_uri}:{port}")
+            ui.step(
+                "Unix socket server" if unix_socket_path else "HTTP server",
+                unix_socket_path or f"{base_uri}:{port}",
+            )
             if external_url:
                 ui.detail(f"external URL {external_url}")
         else:
@@ -1065,6 +1163,12 @@ def main():
         ui.blank()
 
         if args.transport == "streamable-http":
+            if unix_socket_path:
+                _run_on_unix_socket(
+                    ui, unix_socket_path, is_stateless_mode() or stateless_http
+                )
+                return
+
             # Check port availability before starting HTTP server
             conflict = _http_port_conflict(host, port)
             if conflict is not None:

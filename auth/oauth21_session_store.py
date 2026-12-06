@@ -44,22 +44,9 @@ def _unlock_file(file_handle: IO[str]) -> None:
 
 def _get_default_oauth_state_file() -> str:
     """Resolve the shared OAuth state file path inside the credentials directory."""
-    workspace_creds_dir = os.getenv("WORKSPACE_MCP_CREDENTIALS_DIR")
-    if workspace_creds_dir:
-        base_dir = os.path.expanduser(workspace_creds_dir)
-    else:
-        google_creds_dir = os.getenv("GOOGLE_MCP_CREDENTIALS_DIR")
-        if google_creds_dir:
-            base_dir = os.path.expanduser(google_creds_dir)
-        else:
-            home_dir = os.path.expanduser("~")
-            if home_dir and home_dir != "~":
-                base_dir = os.path.join(
-                    home_dir, ".google_workspace_mcp", "credentials"
-                )
-            else:
-                base_dir = os.path.join(os.getcwd(), ".credentials")
+    from core.paths import get_credentials_dir
 
+    base_dir = get_credentials_dir()
     return os.path.join(base_dir, "oauth_states.json")
 
 

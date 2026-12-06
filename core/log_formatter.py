@@ -199,14 +199,14 @@ def _resolve_log_dir() -> str:
 
     Priority:
     1. ``WORKSPACE_MCP_LOG_DIR`` (preferred)
-    2. ``~/.google_workspace_mcp/logs`` (default)
+    2. ``<WORKSPACE_MCP_DIR>/logs``
+    3. ``~/.google_workspace_mcp/logs`` (default)
 
     Tilde expansion is applied to env-var values so paths like ``~/logs`` work.
     """
-    env_log_dir = os.getenv("WORKSPACE_MCP_LOG_DIR")
-    if env_log_dir:
-        return os.path.expanduser(env_log_dir)
-    return os.path.join(os.path.expanduser("~"), ".google_workspace_mcp", "logs")
+    from core.paths import get_log_dir
+
+    return get_log_dir()
 
 
 def configure_file_logging(logger_name: str | None = None) -> bool:
