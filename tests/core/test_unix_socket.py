@@ -194,3 +194,68 @@ def test_server_removes_socket_on_sigterm(tmp_path):
     finally:
         proc.kill()
     assert not sock_path.exists()
+
+
+def test_relative_root_is_made_absolute(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(paths.ROOT_ENV, "rel")
+    assert paths.get_data_root() == str(tmp_path / "rel")
+
+
+def test_credentials_dir_check_creates_private_directory(tmp_path):
+    from core.utils import check_credentials_directory_permissions
+
+    old = os.umask(0o022)
+    try:
+        target = tmp_path / "a" / "b"
+        check_credentials_directory_permissions(str(target))
+    finally:
+        os.umask(old)
+    assert (target.stat().st_mode & 0o777) == 0o700
+
+
+def test_socket_mode_callback_listener_is_guarded(monkeypatch):
+    from unittest.mock import AsyncMock, patch
+
+    from fastapi.testclient import TestClient
+
+    from auth.oauth_callback_server import MinimalOAuthServer
+    from core.attachment_storage import CALLBACK_TOKEN_ENV
+
+    monkeypatch.setenv("MCP_SINGLE_USER_MODE", "1")
+    with patch("core.attachment_storage.get_attachment_storage") as storage:
+        client = TestClient(MinimalOAuthServer().app)
+
+    with (
+        patch(
+            "auth.oauth_callback_server.handle_auth_callback",
+            new=AsyncMock(return_value=("u@example.com", object())),
+        ) as handler,
+        patch("auth.oauth_callback_server.check_client_secrets", return_value=None),
+    ):
+        monkeypatch.delenv(CALLBACK_TOKEN_ENV, raising=False)
+        client.get("/oauth2callback?code=c")
+        assert handler.call_args.kwargs["allow_missing_state_fallback"] is True
+
+        monkeypatch.setenv(CALLBACK_TOKEN_ENV, "secret")
+        client.get("/oauth2callback?code=c")
+        assert handler.call_args.kwargs["allow_missing_state_fallback"] is False
+
+    storage.return_value.get_attachment_metadata.return_value = None
+    monkeypatch.setenv(CALLBACK_TOKEN_ENV, "secret")
+    assert client.get("/attachments/x").status_code == 404
+    assert client.get("/attachments/x?t=wrong").status_code == 404
+    storage.return_value.get_attachment_metadata.assert_not_called()
+    client.get("/attachments/x?t=secret")
+    storage.return_value.get_attachment_metadata.assert_called_once()
+
+
+def test_socket_mode_port_range_is_wide_and_high():
+    from auth.port_resolver import (
+        SOCKET_MODE_FALLBACK_COUNT,
+        SOCKET_MODE_PREFERRED_PORT,
+    )
+
+    assert SOCKET_MODE_PREFERRED_PORT >= 10000
+    assert SOCKET_MODE_PREFERRED_PORT + SOCKET_MODE_FALLBACK_COUNT < 32768
+    assert SOCKET_MODE_FALLBACK_COUNT >= 50

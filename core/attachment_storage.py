@@ -452,6 +452,11 @@ def resolve_local_attachment(url: str) -> Optional[tuple[Path, Dict]]:
     return Path(file_path), metadata
 
 
+# Set only in Unix socket mode, where the attachment route shares a loopback
+# port with other local users; the URL then carries this secret.
+CALLBACK_TOKEN_ENV = "WORKSPACE_MCP_CALLBACK_TOKEN"
+
+
 def get_attachment_url(file_id: str) -> str:
     """
     Generate a URL for accessing an attachment.
@@ -493,4 +498,6 @@ def get_attachment_url(file_id: str) -> str:
     else:
         base_url = f"{WORKSPACE_MCP_BASE_URI}:{WORKSPACE_MCP_PORT}"
 
-    return f"{base_url}/attachments/{file_id}"
+    url = f"{base_url}/attachments/{file_id}"
+    token = os.getenv(CALLBACK_TOKEN_ENV)
+    return f"{url}?t={token}" if token else url

@@ -9,6 +9,7 @@ import asyncio
 import errno
 import logging
 import os
+import secrets
 import threading
 import time
 import socket
@@ -27,6 +28,7 @@ from auth.oauth_responses import (
     create_success_response,
     create_server_error_response,
 )
+from core.attachment_storage import CALLBACK_TOKEN_ENV
 from auth.google_auth import handle_auth_callback, check_client_secrets
 from auth.oauth_config import (
     get_oauth_redirect_uri,
@@ -99,8 +101,11 @@ class MinimalOAuthServer:
                     authorization_response=str(request.url),
                     redirect_uri=redirect_uri,
                     session_id=None,
+                    # Not in socket mode: any local user can reach this port, and
+                    # the fallback consumes the owner's pending state unseen.
                     allow_missing_state_fallback=os.getenv("MCP_SINGLE_USER_MODE")
-                    == "1",
+                    == "1"
+                    and not os.getenv(CALLBACK_TOKEN_ENV),
                 )
 
                 logger.info(
@@ -122,6 +127,13 @@ class MinimalOAuthServer:
         @self.app.get("/attachments/{file_id}")
         async def serve_attachment(file_id: str, request: Request):
             """Serve a stored attachment file."""
+            expected = os.getenv(CALLBACK_TOKEN_ENV)
+            if expected and not secrets.compare_digest(
+                request.query_params.get("t", ""), expected
+            ):
+                return JSONResponse(
+                    {"error": "Attachment not found or expired"}, status_code=404
+                )
             storage = get_attachment_storage()
             metadata = storage.get_attachment_metadata(file_id)
 

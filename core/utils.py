@@ -517,7 +517,7 @@ def check_credentials_directory_permissions(credentials_dir: str = None) -> None
     # once. Keep the check idempotent: create the directory if needed, probe with
     # a unique temporary file, and never remove the shared directory on failure.
     try:
-        os.makedirs(credentials_dir, exist_ok=True)
+        os.makedirs(credentials_dir, mode=0o700, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             dir=credentials_dir, prefix=".permission_test_"
         ) as probe:

@@ -18,6 +18,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PREFERRED_PORT = 8000
 DEFAULT_FALLBACK_COUNT = 4
+# Socket mode keeps the loopback callback listener out of the crowded 8000
+# range: 24580-24679 is above the well-known ports, below Linux's ephemeral
+# range (32768+), and not a default for common developer tools.
+SOCKET_MODE_PREFERRED_PORT = 24580
+SOCKET_MODE_FALLBACK_COUNT = 99
 RESOLVED_PORT_ENV = "WORKSPACE_MCP_RESOLVED_PORT"
 
 

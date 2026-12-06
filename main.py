@@ -156,7 +156,10 @@ def _loopback_redirect_port(redirect_uri: str | None) -> int | None:
     return port
 
 
-def resolve_stdio_callback_port() -> None:
+def resolve_stdio_callback_port(
+    default_port: Optional[int] = None,
+    default_fallback_count: Optional[int] = None,
+) -> None:
     """
     Late-bind the legacy stdio OAuth callback port.
 
@@ -170,8 +173,23 @@ def resolve_stdio_callback_port() -> None:
     redirect_uri = os.getenv("GOOGLE_OAUTH_REDIRECT_URI")
     pinned_port = _loopback_redirect_port(redirect_uri)
 
+    if pinned_port is None:
+        pinned_or_default = default_port
+    else:
+        pinned_or_default = pinned_port
+    fallback_count = None
+    if default_fallback_count is not None and not os.getenv(
+        "WORKSPACE_MCP_PORT_FALLBACK_COUNT"
+    ):
+        fallback_count = default_fallback_count
+
     try:
-        resolve_port(preferred=pinned_port, allow_fallback=not redirect_uri)
+        extra = {} if fallback_count is None else {"fallback_count": fallback_count}
+        resolve_port(
+            preferred=pinned_or_default,
+            allow_fallback=not redirect_uri,
+            **extra,
+        )
     except PortConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -566,7 +584,7 @@ def _restore_stdout() -> None:
         print(captured, end="", file=sys.stderr)
 
 
-def _run_on_unix_socket(ui, path: str, stateless: bool) -> None:
+def _run_on_unix_socket(ui, path: str, stateless: bool = False) -> None:
     """Serve streamable-http on a pre-bound private socket until shutdown."""
     import atexit
 
@@ -594,6 +612,18 @@ def _run_on_unix_socket(ui, path: str, stateless: bool) -> None:
         _cleanup()
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
+
+    class _SocketBanner(logging.Filter):
+        # FastMCP reports its unused default host and port even when serving a
+        # pre-bound socket; say where it is really listening.
+        def filter(self, record: logging.LogRecord) -> bool:
+            message = record.getMessage()
+            if "Starting MCP server" in message and " on http://" in message:
+                record.msg = message.split(" on http://")[0] + f" on unix:{path}"
+                record.args = None
+            return True
+
+    logging.getLogger("fastmcp.server.mixins.transport").addFilter(_SocketBanner())
 
     for name in ("SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
@@ -829,8 +859,24 @@ def main():
     resolve_callback_port_for_transport(args.transport)
     if unix_socket_path:
         # The socket has no TCP port to receive the Google redirect, so the
-        # loopback callback listener used by stdio serves it instead.
-        resolve_stdio_callback_port()
+        # loopback callback listener used by stdio serves it instead. That
+        # listener is reachable by every local user, so it gets its own
+        # high port range and a secret for the attachment route.
+        import secrets
+
+        from auth.port_resolver import (
+            SOCKET_MODE_FALLBACK_COUNT,
+            SOCKET_MODE_PREFERRED_PORT,
+        )
+        from core.attachment_storage import CALLBACK_TOKEN_ENV
+
+        os.environ[CALLBACK_TOKEN_ENV] = secrets.token_urlsafe(32)
+        resolve_stdio_callback_port(
+            default_port=int(
+                os.getenv("WORKSPACE_MCP_PORT") or SOCKET_MODE_PREFERRED_PORT
+            ),
+            default_fallback_count=SOCKET_MODE_FALLBACK_COUNT,
+        )
 
     # Set port and base URI once for reuse throughout the function
     if os.getenv("WORKSPACE_MCP_RESOLVED_PORT") == "1":
@@ -867,7 +913,13 @@ def main():
             transport=args.transport,
             mode=mode,
             python_version=pyver,
-            url=display_url if args.transport == "streamable-http" else None,
+            url=(
+                f"unix:{unix_socket_path}"
+                if unix_socket_path
+                else display_url
+                if args.transport == "streamable-http"
+                else None
+            ),
             flags=flags,
         )
     )
@@ -1164,9 +1216,8 @@ def main():
 
         if args.transport == "streamable-http":
             if unix_socket_path:
-                _run_on_unix_socket(
-                    ui, unix_socket_path, is_stateless_mode() or stateless_http
-                )
+                # Stateless mode needs OAuth 2.1, which socket mode refuses.
+                _run_on_unix_socket(ui, unix_socket_path, stateless_http)
                 return
 
             # Check port availability before starting HTTP server

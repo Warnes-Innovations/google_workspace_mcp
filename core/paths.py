@@ -28,7 +28,8 @@ def get_data_root() -> Optional[str]:
     """Return the data root, or None when no home directory can be resolved."""
     configured = _env_path(ROOT_ENV)
     if configured:
-        return configured
+        # Absolute, so a later chdir cannot move where credentials are read.
+        return os.path.abspath(configured)
     home_dir = os.path.expanduser("~")
     if home_dir and home_dir != "~":
         return os.path.join(home_dir, DEFAULT_ROOT_NAME)
